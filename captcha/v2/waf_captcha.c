@@ -4,14 +4,16 @@
  * Instead of redirecting the client to the captcha, the filter forwards the
  * request to the captcha server, processes the "x-waf-captcha-challenge"
  * service header of the answer and either gives the captcha page back to the
- * client ("progress") or unbans the client and serves the page the client was
- * originally heading to ("complete").
+ * client ("progress") or, after a correct answer, issues a pass when the
+ * request was banned for BT 7, 9 or 10 and serves the page the client was
+ * originally heading to ("complete"). The ban itself stays.
  */
 
 #include "waf_captcha.h"
 #include "waf_captcha_compat.h"
 #include "waf_request_parser.h"
 #include "waf_antibot_cookie.h"
+#include "waf_bot_ban.h"
 #include "waf_exchange.h"
 #include "waf_descriptions.h"
 
@@ -45,7 +47,6 @@ static ngx_str_t waf_captcha_complete = ngx_string("complete");
 static ngx_str_t waf_captcha_progress = ngx_string("progress");
 static ngx_str_t waf_captcha_cookie = ngx_string("mikiri-captcha");
 static ngx_str_t waf_captcha_set_cookie_key = ngx_string("Set-Cookie");
-static ngx_str_t waf_captcha_mlc_type = ngx_string("captcha");
 static ngx_str_t waf_captcha_get_method = ngx_string("GET");
 static ngx_str_t waf_captcha_root_path = ngx_string("/");
 static ngx_str_t waf_captcha_https_schema = ngx_string("https");
@@ -1757,8 +1758,7 @@ static ngx_int_t waf_captcha_reply(ngx_http_waf_main_conf_t *wmc, ngx_http_reque
 
 static ngx_int_t waf_captcha_unban(ngx_http_waf_main_conf_t *wmc, ngx_http_request_ctx_t *rctx,
                                    ngx_http_request_t *r, ngx_waf_captcha_ctx_t *cc) {
-  ngx_str_t    ip, mlc_s, uri, args;
-  char         alloc_r;
+  ngx_str_t    ip, uri, args;
   ngx_int_t    unban_rc;
   ngx_buf_t    *unban_buf;
   ngx_chain_t  unban_out;
@@ -1766,9 +1766,20 @@ static ngx_int_t waf_captcha_unban(ngx_http_waf_main_conf_t *wmc, ngx_http_reque
 
   ip = r->connection->addr_text;
 
-  waf_delete_banned_ip(&ip, &shm_var, wmc);
+  /* BT 7/9/10 keep the ban. CAPTCHA issues a pass for this browser only.
+   * A CAPTCHA shown by Antibot does not issue that pass. */
+  if (rctx->block == WAF_BLOCK_BY_MLC_BF
+      || rctx->block == WAF_BLOCK_BY_MLC_FLOOD
+      || rctx->block == WAF_BLOCK_BY_MLC_DDOS) {
+    if (rctx->ban_host.len == 0) {
+      waf_ban_host(r, wmc, &rctx->ban_host);
+    }
+    if (waf_bot_pass_issue(wmc, rctx, r, &rctx->ban_host) != NGX_OK) {
+      return NGX_HTTP_FORBIDDEN;
+    }
+  }
 
-  /* A solved CAPTCHA still unbans the address when the pass cookie cannot be raised. */
+  /* A solved CAPTCHA still raises the antibot cookie when that cookie is present. */
   if (waf_antibot_cookie_upgrade(wmc, rctx, r) != NGX_OK) {
     waf_log_error(WAF_LOG_ERR, WAF_CAT_ANTIBOT, wmc, NULL, NGX_LOG_ERR, r->connection->log, 0,
                   STR_AB_COOKIE_RAISE, &rctx->req_id_s);
@@ -1776,14 +1787,6 @@ static ngx_int_t waf_captcha_unban(ngx_http_waf_main_conf_t *wmc, ngx_http_reque
 
   waf_log_error(WAF_LOG_INFO, WAF_CAT_MISC, wmc, NULL, NGX_LOG_INFO, r->connection->log, 0,
                  STR_CAPTCHA_UNBAN, &ip, &rctx->req_id_s);
-
-  mlc_s.data = NULL;
-  mlc_s.len = 0;
-  waf_serial_data(r, wmc, &mlc_s, 1, waf_captcha_mlc_type, &ip);
-  if (mlc_s.data != NULL) {
-    rmq_send(wmc, "waf", &mlc_s);
-    waf_pfree(mlc_s.data, &alloc_r, rctx->r_pool);
-  }
 
   uri = cc->origin_uri;
   args = cc->origin_args;
@@ -1835,6 +1838,9 @@ static ngx_int_t waf_captcha_unban(ngx_http_waf_main_conf_t *wmc, ngx_http_reque
   rctx->block = 0;
 
   r->headers_out.status = NGX_HTTP_OK;
+  if (waf_antibot_nostore(r) != NGX_OK) {
+    return NGX_HTTP_INTERNAL_SERVER_ERROR;
+  }
 
   unban_len = (size_t)(sizeof(redirect_html) + uri.len);
 
